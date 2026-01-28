@@ -1,0 +1,25 @@
+# 编译输出目录
+build/
+debug/
+release/
+
+# 编译临时文件
+Makefile*
+*.o
+*.obj
+*.exe
+*.dll
+*.stash
+
+# Qt 自动生成文件
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# 用户配置
+*.pro.user
+.qtcreator/
+
+# 运行日志 (非常重要！)
+Logs/
+*.log

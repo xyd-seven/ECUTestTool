@@ -1,0 +1,30 @@
+CompileFlags:
+  Add:
+    # 强制指定目标系统（解决标准库识别问题）
+    - "--target=x86_64-w64-mingw32"
+    
+    # --- Qt 头文件 ---
+    - "-ID:/QT5.15.2/5.15.2/mingw81_64/include"
+    - "-ID:/QT5.15.2/5.15.2/mingw81_64/include/QtCore"
+    - "-ID:/QT5.15.2/5.15.2/mingw81_64/include/QtGui"
+    - "-ID:/QT5.15.2/5.15.2/mingw81_64/include/QtWidgets"
+    - "-ID:/QT5.15.2/5.15.2/mingw81_64/include/QtSerialPort"
+
+    # --- MinGW C++ 标准库 (请确保 8.1.0 目录名正确) ---
+    - "-ID:/QT5.15.2/Tools/mingw810_64/lib/gcc/x86_64-w64-mingw32/8.1.0/include/c++"
+    - "-ID:/QT5.15.2/Tools/mingw810_64/lib/gcc/x86_64-w64-mingw32/8.1.0/include/c++/x86_64-w64-mingw32"
+    - "-ID:/QT5.15.2/Tools/mingw810_64/lib/gcc/x86_64-w64-mingw32/8.1.0/include/c++/backward"
+    - "-ID:/QT5.15.2/Tools/mingw810_64/x86_64-w64-mingw32/include"
+    - "-ID:/QT5.15.2/Tools/mingw810_64/lib/gcc/x86_64-w64-mingw32/8.1.0/include"
+
+    # --- 宏定义 ---
+    - "-DQT_CORE_LIB"
+    - "-DQT_GUI_LIB"
+    - "-DQT_WIDGETS_LIB"
+    - "-DQT_SERIALPORT_LIB"
+    - "-D_UNICODE"
+    - "-DUNICODE"
+    
+    # --- 编译器增强 ---
+    - "-fms-extensions"
+    - "-fdelayed-template-parsing"
