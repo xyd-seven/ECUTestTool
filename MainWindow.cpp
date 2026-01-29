@@ -514,7 +514,7 @@ void MainWindow::finalizePlcResult()
         DeviceChannelWidget* ch = m_channels[i];
         if (!ch) continue;
 
-        // 从属性中读取结果（包含空通道判定的结果）
+        // 从属性中读取结果
         bool isPass = ch->property("finalResult").toBool();
 
         // 检查是否有 IMEI 混料错误
@@ -522,29 +522,37 @@ void MainWindow::finalizePlcResult()
             hasGlobalImeiError = true;
         }
 
-        int addrOk = 1655 + i; // M1655+
-        int addrNg = 1660 + i; // M1660+
+        int addrOk = 1655 + i; // OK地址: M1655, M1656, M1657, M1658
+        int addrNg = 1660 + i; // NG地址: M1660, M1661, M1662, M1663
 
+        // 【核心修改】 严格复刻 MFC 逻辑：
+        // 只发送“触发”信号 (Write 1)，绝对不发送“清除”信号 (Write 0)。
+        // PLC 侧通常会在下一轮启动信号 (M1600) 到来时自动复位这些区域。
         if (isPass) {
-            m_plc->writeDevice(addrOk, true);  // 写 OK
-            m_plc->writeDevice(addrNg, false); // 清 NG
+            // 通道合格 -> 只置位 OK 地址
+            m_plc->writeDevice(addrOk, true);
+            appendToLog(QString(">>> [PLC] Ch%1 PASS -> Set M%2=1").arg(i+1).arg(addrOk));
         } else {
-            m_plc->writeDevice(addrOk, false); // 清 OK
-            m_plc->writeDevice(addrNg, true);  // 写 NG
+            // 通道失败 -> 只置位 NG 地址
+            m_plc->writeDevice(addrNg, true);
+            appendToLog(QString(">>> [PLC] Ch%1 FAIL -> Set M%2=1").arg(i+1).arg(addrNg));
         }
     }
 
-    // 处理严重报警 M1665
-    m_plc->writeDevice(1665, hasGlobalImeiError);
+    // 处理严重报警 M1665 (IMEI 错误)
+    // 这个信号比较特殊，如果有错通常必须报，没错是否要清零取决于 PLC 逻辑。
+    // 为了保险起见，这里可以保持“有错才报”，或者维持原状。
+    // 既然要求“只发送 NG”，那我们只在出错时置位。
     if (hasGlobalImeiError) {
-        appendToLog(">>> [PLC] 严重报警: 检测到 IMEI 混料 (M1665 ON)");
+        m_plc->writeDevice(1665, true);
+        appendToLog(">>> [PLC] 严重报警: 检测到 IMEI 混料 (Set M1665=1)");
     }
 
     // --- 第二阶段：延时 200ms 后再写入放行信号 (M1650) ---
     // 增加物理延时，确保 PLC 扫描周期能捕捉到前面的状态切换
     QTimer::singleShot(200, this, [this](){
         if (m_plc) {
-            appendToLog(">>> [PLC] 状态已稳定，发送流程结束信号 (M1650 ON)");
+            appendToLog(">>> [PLC] 状态已稳定，发送流程结束信号 (Set M1650=1)");
             m_plc->writeDevice(1650, true);
         }
 

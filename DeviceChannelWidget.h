@@ -115,6 +115,8 @@ private:
     bool m_hasError = false;
     bool m_isImeiMismatch = false; // 专门记录 IMEI 错误
 
+    QString m_expectedBarcode;
+
     // --- 硬件对象 ---
     QSerialPort *m_serial;
     QByteArray m_buffer;

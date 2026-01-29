@@ -266,6 +266,7 @@ void DeviceChannelWidget::resetUI(bool keepBarcode) {
     m_tableRes->verticalHeader()->setVisible(false);
 
     m_mapResRow.clear();
+    m_expectedBarcode.clear();
 
     for(int i=0; i<teleRules.size(); i++) {
         int r = i / 4;
@@ -354,169 +355,186 @@ void DeviceChannelWidget::processBuffer() {
 }
 
 // ====================================================================
-// 4. 核心解析逻辑 (修复重复重置BUG)
+// [修正版 v7] 核心解析逻辑 (包含 IMSI 智能抗噪 + 全局自愈)
 // ====================================================================
 void DeviceChannelWidget::parseLine(const QString &line) {
     if(!m_isTesting) return;
 
-    // 预处理
     QString cleanLine = line.trimmed();
     if (cleanLine.isEmpty()) return;
 
-    // =======================================================
-    // A. [保留原有功能] 遥测数据处理 ($info)
-    // =======================================================
+    // A. 遥测数据处理 ($info)
     if(cleanLine.contains("$info,")) {
         int start = cleanLine.indexOf("$info,");
-        // 调用您原有的 parseTelemetry 函数
         parseTelemetry(cleanLine.mid(start + 6));
+        if (!m_hasError) performComparison();
         return;
     }
 
-    // B. 获取规则
+    // B. 身份数据处理 (IMEI / IMSI)
     const auto idRules = ConfigManager::instance().getIdentityRules();
-    qint64 now = QDateTime::currentMSecsSinceEpoch();
-    bool anyUpdate = false;
+    bool dataUpdated = false;
 
-    // C. 遍历规则
     for(const auto& rule : idRules) {
         if(!rule.enable) continue;
 
         if(cleanLine.startsWith(rule.prefix, Qt::CaseInsensitive)) {
             QString key = rule.key.toUpper();
-
-            // 提取值
             QString val = cleanLine.mid(rule.prefix.length()).trimmed();
             if (val.startsWith(":")) val = val.mid(1).trimmed();
             if(val.isEmpty()) continue;
 
-            // [1. 去重机制]
-            if (m_currentIds.value(key) == val) {
-                if (now - m_lastResetTime < 8000) continue;
-            }
-
-            qDebug() << ">>> [Serial Recv] Channel" << m_id << "Got:" << key << "=" << val;
+            // 获取当前内存里已有的值
+            QString currentStored = m_currentIds.value(key);
 
             // =======================================================
-            // 【修改点 1】 立即更新数据和显示 (无论对错)
+            // [智能抗噪逻辑 2.0]
             // =======================================================
-            // 这样即使比对失败，界面上也能看到刚刚读到的错误条码
-            m_currentIds.insert(key, val);
-            updateSerialDisplay();
-            anyUpdate = true;
+            bool isNoise = false;
 
-            // [注意] 已移除 emit identityDetected(); 改为 PLC 启动时主动加载
-
-            // =======================================================
-            // [2. 期望值严格比对]
-            // =======================================================
+            // case 1: 针对 "有固定期望值" 的字段 (如 IMEI)
+            // 如果当前值已匹配期望，而新值不匹配 -> 视为噪声
             if (m_expectedIds.contains(key)) {
                 QString expected = m_expectedIds.value(key);
+                if (currentStored == expected && val != expected) {
+                    isNoise = true;
+                }
+            }
+            // case 2: 针对 "IMSI" (动态白名单验证)
+            // 如果当前值已通过白名单，而新值无法通过白名单 -> 视为噪声 (修复你的问题)
+            else if (key == "IMSI" && !currentStored.isEmpty()) {
+                QString dummy;
+                // 1. 检查"旧值"是否合法
+                bool oldIsLegit = SnManager::instance()->checkIdentity(currentStored, dummy);
 
-                if (val != expected) {
-                    // 【修改点 2】 发现错误：只标记，不退出
-                    m_hasError = true;
+                if (oldIsLegit) {
+                    // 2. 检查"新值"是否合法
+                    bool newIsLegit = SnManager::instance()->checkIdentity(val, dummy);
 
-                    // 标记严重错误类型
-                    if (key == "IMEI") {
-                        m_isImeiMismatch = true;
+                    // 如果旧的合法，新的非法 -> 肯定是干扰，丢弃！
+                    if (!newIsLegit) {
+                        isNoise = true;
                     }
-
-                    // 记录红字日志
-                    m_logView->appendPlainText(QString(">>> ERROR: %1 不匹配!").arg(rule.name));
-                    m_logView->appendPlainText(QString("    期望: [%1]").arg(expected));
-                    m_logView->appendPlainText(QString("    实际: [%1]").arg(val));
-
-                    // 界面变红
-                    setChannelStatus(false);
-
-                    // 【关键】 绝对不要在这里 emit testFinished 或 return
-                    // 让程序继续跑，直到超时定时器触发
-                } else {
-                    m_logView->appendPlainText(QString(">>> OK: %1 匹配成功").arg(rule.name));
                 }
             }
 
-            // [3. 启动超时计时器] (如果没启动)
-            if (!m_testTimer->isActive()) {
-                int timeoutMs = ConfigManager::instance().getTestTimeout();
-                m_testTimer->start(timeoutMs);
-                m_logView->appendPlainText(QString(">>> 测试开始，倒计时: %1 秒").arg(timeoutMs/1000.0));
+            // 执行丢弃
+            if (isNoise) {
+                qDebug() << ">>> [抗噪] 忽略干扰数据:" << key << val << "(已锁定有效值:" << currentStored << ")";
+                continue; // 跳过更新，直接处理下一行
             }
 
             // =======================================================
-            // [保留原有功能] 业务逻辑 (IMEI上报 & SN校验)
+            // [去重与更新]
             // =======================================================
+            qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (currentStored == val) {
+                if (now - m_lastResetTime < 5000) continue;
+            }
+
+            m_currentIds.insert(key, val);
+            updateSerialDisplay();
+            dataUpdated = true;
+
             if (key == "IMEI") emit identityReported(val);
-
-            // --- SN 校验逻辑 (保留您之前的 SnManager 代码) ---
-            if (key == "IMSI") {
-                bool isSnCheckEnabled = ConfigManager::instance().isSnVerificationEnabled();
-
-                if (m_snManager && isSnCheckEnabled) {
-                    QString outSn;
-                    bool isLegit = m_snManager->checkIdentity(val, outSn);
-
-                    // =================================================================
-                    // 【逻辑分支 A】: 合法设备 (白名单校验通过)
-                    // =================================================================
-                    if (isLegit) {
-                        // 1. 【核心修改】 收到正确数据，尝试“挽救”/“复位”错误状态
-                        // 只有当之前的错误是“混料/非法设备”导致时，才尝试清除
-                        // 这样就实现了“发现错误变红 -> 再次收到正确数据 -> 变绿”的效果
-                        if (m_isImeiMismatch) {
-                            m_hasError = false;       // 清除通用错误标记
-                            m_isImeiMismatch = false; // 清除混料标记
-                            if (m_logView) m_logView->appendPlainText(">>> Info: 收到正确数据，错误状态已清除");
-                        }
-
-                        // 2. 关联 SN
-                        if (!outSn.isEmpty()) {
-                            m_currentIds.insert("SN", outSn);
-
-                            // 3. 进一步检查：白名单查出的 SN 是否与文件里期望的 SN 一致？
-                            if (m_expectedIds.contains("SN")) {
-                                if (m_expectedIds.value("SN") != outSn) {
-                                    // 虽然白名单里有，但不是我们要测的那个（比如扫码扫的是A，串口发的是B）
-                                    m_hasError = true;
-                                    if (m_logView) m_logView->appendPlainText(">>> Error: SN 不匹配 (白名单 vs 文件)");
-                                }
-                            }
-                        }
-
-                        // 4. 刷新界面 (如果 m_hasError 被清除了，这里就会变绿)
-                        updateSerialDisplay();
-                    }
-                    // =================================================================
-                    // 【逻辑分支 B】: 非法设备 (不在白名单)
-                    // =================================================================
-                    else {
-                        // 1. 标记错误
-                        m_hasError = true;
-                        m_isImeiMismatch = true;
-
-                        // 2. 打印日志
-                        if (m_logView) {
-                            m_logView->appendPlainText(QString(">>> Error: 非法 IMSI: %1 (不在白名单)").arg(val));
-                        }
-
-                        // 3. 立即刷新界面 (变红)
-                        updateSerialDisplay();
-
-                        // 4. 【保持之前的修改】 不中断测试，允许重复接收
-                    }
-                }
-            }
-
-            // 处理完这一行就跳出循环
             break;
         }
     }
 
-    // D. 尝试判定结果 (仅当无错误时才尝试提前 Pass)
-    // 如果 m_hasError 为 true，这里即使数据全了也不会进，会一直等到超时
-    if (anyUpdate && !m_hasError) {
-        performComparison();
+    // C. 全局健康检查 (数据更新后重新评估状态)
+    if (dataUpdated) {
+
+        bool isCleanNow = true;
+        QString errorMsg;
+
+        // 1. 检查 SN.txt 期望值 (IMEI 等)
+        for(auto k : m_expectedIds.keys()) {
+            QString curr = m_currentIds.value(k);
+            QString exp = m_expectedIds.value(k);
+            if (!curr.isEmpty() && curr != exp) {
+                isCleanNow = false;
+                errorMsg = QString("%1 不匹配 (期望:%2 实际:%3)").arg(k).arg(exp).arg(curr);
+                if (k == "IMEI") m_isImeiMismatch = true;
+                break;
+            }
+        }
+
+        // 2. 检查 IMSI 白名单 & 自动补全 SN
+        if (isCleanNow && m_currentIds.contains("IMSI")) {
+            QString imsi = m_currentIds.value("IMSI");
+
+            // 只要开启校验就查表
+            if (ConfigManager::instance().isSnVerificationEnabled()) {
+                QString outSn;
+                bool isLegit = SnManager::instance()->checkIdentity(imsi, outSn);
+
+                if (!isLegit) {
+                    isCleanNow = false;
+                    errorMsg = QString("非法 IMSI (不在白名单): %1").arg(imsi);
+                    m_isImeiMismatch = true;
+                } else {
+                    // 合法 -> 更新 SN
+                    m_currentIds.insert("SN", outSn);
+                    updateSerialDisplay();
+
+                    // 校验 SN 期望
+                    if (m_expectedIds.contains("SN")) {
+                        if (m_expectedIds.value("SN") != outSn) {
+                            isCleanNow = false;
+                            errorMsg = QString("SN 不匹配 (期望:%1 实际:%2)").arg(m_expectedIds.value("SN")).arg(outSn);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 检查 扫码枪输入 (Barcode) 一致性
+        if (isCleanNow && !m_expectedBarcode.isEmpty()) {
+            QString scanImei, scanSn;
+            QRegExp rxImei("IMEI:(\\d+)");
+            if (rxImei.indexIn(m_expectedBarcode) != -1) scanImei = rxImei.cap(1);
+
+            QRegExp rxSn("S/N:(\\d+)");
+            if (rxSn.indexIn(m_expectedBarcode) != -1) scanSn = rxSn.cap(1);
+
+            QString currImei = m_currentIds.value("IMEI");
+            if (!scanImei.isEmpty() && !currImei.isEmpty() && scanImei != currImei) {
+                isCleanNow = false;
+                errorMsg = QString("扫码 IMEI 不匹配 (扫码:%1 串口:%2)").arg(scanImei).arg(currImei);
+                m_isImeiMismatch = true;
+            }
+
+            QString currSn = m_currentIds.value("SN");
+            if (!scanSn.isEmpty() && !currSn.isEmpty() && scanSn != currSn) {
+                isCleanNow = false;
+                errorMsg = QString("扫码 SN 不匹配 (扫码:%1 库中:%2)").arg(scanSn).arg(currSn);
+            }
+        }
+
+        // D. 应用状态
+        if (isCleanNow) {
+            if (m_hasError) {
+                m_hasError = false;
+                m_isImeiMismatch = false;
+                if (m_logView) m_logView->appendPlainText(">>> Info: 数据已修正，错误状态清除。");
+            }
+            updateSerialDisplay(); // 去除红色
+            performComparison();   // 尝试变绿
+        } else {
+            if (!m_hasError) {
+                if (m_logView) m_logView->appendPlainText(">>> ERROR: " + errorMsg);
+            }
+            m_hasError = true;
+            setChannelStatus(false); // 变红
+            updateSerialDisplay();
+        }
+    }
+
+    // [启动计时器]
+    if (!m_testTimer->isActive()) {
+        int timeoutMs = ConfigManager::instance().getTestTimeout();
+        m_testTimer->start(timeoutMs);
+        if (m_logView) m_logView->appendPlainText(QString(">>> 测试开始，倒计时: %1 秒").arg(timeoutMs/1000.0));
     }
 }
 
@@ -699,35 +717,120 @@ void DeviceChannelWidget::updateResultItem(const QString &key, const QString &va
     }
 }
 
+// ===========================================================================
+// [新增] 静态辅助函数：将生产数据写入 D 盘文件 (复刻 MFC 逻辑)
+// ===========================================================================
+static void saveToProductionLog(const QString &imei, const QString &sn, const QString &imsi) {
+    // 只有数据齐全才保存，防止写入空行
+    if (imei.isEmpty() || sn.isEmpty() || imsi.isEmpty()) return;
+
+    QFile file("D:/ei_sn_si.txt");
+    // 使用 Append 模式，追加到文件末尾；Text 模式会自动处理 Windows 换行符
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        QTextStream out(&file);
+        // 格式: IMEI:869... S/N:182... IMSI:520...
+        out << "IMEI:" << imei << " S/N:" << sn << " IMSI:" << imsi << "\n";
+        file.close();
+    }
+}
+
+
+// [修正版] 核心判定函数 performComparison
 void DeviceChannelWidget::performComparison() {
-    // [DEBUG] 1. 打印时间戳，方便追踪
-    // qDebug() << QString("\n=== [Channel %1] 状态判定 (%2) ===")
-    //                 .arg(m_id)
-    //                 .arg(QDateTime::currentDateTime().toString("HH:mm:ss.zzz"));
+
+    // --- 前置保护 ---
+    if (!m_isTesting || m_hasError) return; // 已经错了就别再判了
 
     // =================================================================
-    // 步骤 A: 检查 "身份期望值" (源自 D:/SN.txt)
+    // [新增] 步骤 0: 强制校验扫码输入 vs 串口读取 (最高优先级)
+    // =================================================================
+    if (!m_expectedBarcode.isEmpty()) {
+
+        // 1. 提取串口当前读到的实际值
+        QString actualImei = m_currentIds.value("IMEI");
+        QString actualImsi = m_currentIds.value("IMSI");
+
+        // 只有当串口已经读到身份数据时，才进行比对
+        if (!actualImei.isEmpty()) {
+
+            // 2. 解析扫码期望值 (格式假设: IMEI:xxx S/N:yyy)
+            QString expectedImei;
+            QRegExp rxImei("IMEI:(\\d+)");
+            if (rxImei.indexIn(m_expectedBarcode) != -1) {
+                expectedImei = rxImei.cap(1);
+            }
+
+            // 3. [核心阻断] 比对 IMEI
+            if (!expectedImei.isEmpty() && expectedImei != actualImei) {
+                m_hasError = true;
+
+                // 使用现有的布尔标志位
+                m_isImeiMismatch = true;
+
+                QString errMsg = QString(">>> [严重错误] IMEI 不匹配!\n期望: %1\n实际: %2")
+                                     .arg(expectedImei).arg(actualImei);
+
+                if (m_logView) m_logView->appendPlainText(errMsg);
+
+                setChannelStatus(false); // 边框变红
+                updateSerialDisplay();   // 【关键修复】 文字框也立即变红
+                return; // 直接退出
+            }
+        }
+
+        // 4. [核心阻断] 比对 IMSI与SN 的对应关系
+        if (!actualImsi.isEmpty()) {
+            QString expectedSn;
+            QRegExp rxSn("S/N:(\\d+)");
+            if (rxSn.indexIn(m_expectedBarcode) != -1) {
+                expectedSn = rxSn.cap(1);
+            }
+
+            // 如果扫码里带了 SN，我们要验证这个 SN 和 IMSI 是否是一对
+            if (!expectedSn.isEmpty()) {
+                QString dbSn;
+                // 去数据库查这个 IMSI 对应的 SN
+                bool inWhitelist = SnManager::instance()->checkIdentity(actualImsi, dbSn);
+
+                if (!inWhitelist) {
+                    m_hasError = true;
+                    if (m_logView) m_logView->appendPlainText(QString(">>> [错误] 串口 IMSI %1 不在白名单中!").arg(actualImsi));
+
+                    setChannelStatus(false);
+                    updateSerialDisplay(); // 【关键修复】 文字框变红
+                    return;
+                }
+
+                if (dbSn != expectedSn) {
+                    m_hasError = true;
+                    QString errMsg = QString(">>> [严重错误] 混料报警!\nIMSI %1\n库中SN: %2\n扫码SN: %3")
+                                         .arg(actualImsi).arg(dbSn).arg(expectedSn);
+                    if (m_logView) m_logView->appendPlainText(errMsg);
+
+                    setChannelStatus(false);
+                    updateSerialDisplay(); // 【关键修复】 文字框变红
+                    return;
+                }
+            }
+        }
+    }
+
+    // =================================================================
+    // 步骤 A: 检查 "身份期望值" (源自 D:/SN.txt 下发任务)
     // =================================================================
     bool identityPass = true;
-
-    // 如果有期望值（说明文件加载成功），必须逐个比对
     if (!m_expectedIds.isEmpty()) {
         for(auto key : m_expectedIds.keys()) {
             QString expected = m_expectedIds.value(key);
-            QString current = m_currentIds.value(key); // 当前读到的
+            QString current = m_currentIds.value(key);
 
-            // 1. 没读到
             if (current.isEmpty()) {
-                // qDebug() << "   -> [身份] 等待获取:" << key;
                 identityPass = false;
                 break;
             }
 
-            // 2. 读到了但不匹配
             if (current != expected) {
                 qDebug() << "   -> [身份] ❌ 不匹配:" << key << "期望:" << expected << "实际:" << current;
-                // 注意：这里不强制设 m_hasError，因为 parseLine 里已经处理过报错了
-                // 这里主要用于阻断 Pass
                 identityPass = false;
                 break;
             }
@@ -735,35 +838,30 @@ void DeviceChannelWidget::performComparison() {
     }
 
     // =================================================================
-    // 步骤 B: 检查 "遥测规则" (源自 Config / 界面表格)
+    // 步骤 B: 检查 "遥测规则"
     // =================================================================
     auto rules = ConfigManager::instance().getTelemetryRules();
-    bool telemetryAllRecv = true; // 遥测数据是否齐了
-    bool telemetryHasNG = false;  // 是否有 NG 项
+    bool telemetryAllRecv = true;
+    bool telemetryHasNG = false;
 
     for(int i = 0; i < rules.size(); ++i) {
         const auto& rule = rules[i];
         if(!rule.enable) continue;
 
-        // 获取表格里的状态
+        if(rule.type == Type_Display) continue; // Display 类型忽略
+
         int row = i / 4;
         int col = (i % 4) * 2 + 1;
         QTableWidgetItem *item = m_tableRes->item(row, col);
-        QString currentText = item ? item->text() : "NULL";
 
-        // Display 类型不参与判定
-        if(rule.type == Type_Display) continue;
-
-        // 1. 检查是否等待中
+        // 检查是否有值
         if(!item || item->text() == "WAIT" || item->text().isEmpty()) {
-            // qDebug() << "   -> [遥测] 等待数据:" << rule.name;
             telemetryAllRecv = false;
             continue;
         }
 
-        // 2. 检查是否 NG
+        // 检查是否 NG
         if(item->text().startsWith("NG")) {
-            qDebug() << "   -> [遥测] 发现 NG:" << rule.name << "值:" << item->text();
             telemetryHasNG = true;
         }
     }
@@ -771,30 +869,25 @@ void DeviceChannelWidget::performComparison() {
     // =================================================================
     // 步骤 C: 最终综合判定
     // =================================================================
-    // 判定通过的条件：
-    // 1. 没有任何错误标记 (m_hasError 为 false)
-    // 2. 身份比对全部一致 (identityPass 为 true)
-    // 3. 遥测数据全部收齐 (telemetryAllRecv 为 true)
-    // 4. 遥测没有 NG 项 (telemetryHasNG 为 false)
-
     if (!m_hasError && identityPass && telemetryAllRecv && !telemetryHasNG) {
 
         qDebug() << ">>> [结果] ✅ Channel" << m_id << "所有条件满足 -> 触发 PASS";
 
-        // 1. 停止倒计时
+        // 写入 D 盘日志
+        QString imei = m_currentIds.value("IMEI");
+        QString sn   = m_currentIds.value("SN");
+        QString imsi = m_currentIds.value("IMSI");
+        saveToProductionLog(imei, sn, imsi);
+        if (m_logView) m_logView->appendPlainText(">>> Data Saved: D:/ei_sn_si.txt");
+
+        // 停止计时与锁定
         if (m_testTimer->isActive()) m_testTimer->stop();
-
-        // 2. 界面变绿
         setChannelStatus(true);
-
-        // 3. 发送信号 (使用 3 参数版本)
-        // 参数: ID, 是否通过, 失败原因(无)
         emit testFinished(m_id, true, Reason_None);
 
         m_logView->appendPlainText(">>> 最终结果: PASS (提前完成)");
-        m_isTesting = false; // 锁定，防止后续数据干扰
+        m_isTesting = false;
     }
-    // 否则：不做任何操作，继续等待下一次串口数据或超时
 }
 
 void DeviceChannelWidget::setChannelStatus(bool active) {
@@ -1081,6 +1174,9 @@ void DeviceChannelWidget::startTestWithBarcode(const QString &sn)
     // 2. 启动测试（内部会调用 resetUI 和 createLogFile）
     // 传入 true 表示保留刚才设置的条码显示
     startTest(true);
+
+    // [新增] 核心修复：将条码保存到成员变量，供 performComparison 使用
+    m_expectedBarcode = sn;
 
     // 3. 核心逻辑：如果是空条码，立即在日志中记录并判定为 NG
     if (sn.isEmpty()) {
