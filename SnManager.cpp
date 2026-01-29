@@ -3,6 +3,7 @@
 #include <QTextStream>
 #include <QDebug>
 #include <QMutexLocker>
+#include <QRegExp>
 
 SnManager::SnManager(QObject *parent) : QObject(parent)
 {
@@ -13,10 +14,19 @@ SnManager::~SnManager()
     clearData();
 }
 
+QString extractDigits(const QString &input) {
+    QString result;
+    for (const QChar &ch : input) {
+        if (ch.isDigit()) {
+            result.append(ch);
+        }
+    }
+    return result;
+}
+
 // 加载数据文件
 bool SnManager::loadData(const QString &filePath)
 {
-    // 加锁，防止在加载过程中有线程来查表
     QMutexLocker locker(&m_mutex);
 
     QFile file(filePath);
@@ -25,56 +35,68 @@ bool SnManager::loadData(const QString &filePath)
         return false;
     }
 
-    // 先清空旧数据
     m_dataMap.clear();
 
     QTextStream in(&file);
-    // 处理中文编码，如果CSV是GBK需改为 "GBK"，这里默认UTF-8
-    in.setCodec("UTF-8");
+
+    // 【关键修复1】 启用自动 Unicode 检测，自动去除 BOM 头
+    in.setAutoDetectUnicode(true);
 
     int loadedCount = 0;
     while (!in.atEnd()) {
         QString line = in.readLine().trimmed();
         if (line.isEmpty()) continue;
 
-        // 假设 CSV 格式为: IMSI,SN
-        // 例如: 460113362357785,SN20260115001
-        QStringList parts = line.split(',');
+        // 【关键修复2】 兼容逗号、分号、制表符、空格作为分隔符
+        // 使用正则分割，防止 CSV 格式不标准
+        QStringList parts = line.split(QRegExp("[,;\\t\\s]+"), QString::SkipEmptyParts);
 
-        if (parts.size() >= 2) {
-            QString imsi = parts[0].trimmed();
-            QString sn = parts[1].trimmed();
+        if (parts.size() >= 1) {
+            // 【关键修复3】 存入 Map 前，对 Key (IMSI) 进行清洗，只保留数字
+            // 这样能过滤掉 BOM、引号、意外的字母前缀
+            QString imsiRaw = parts[0];
+            QString imsiKey = extractDigits(imsiRaw);
 
-            // 存入哈希表
-            m_dataMap.insert(imsi, sn);
-            loadedCount++;
-        }
-        else if (parts.size() == 1) {
-            // 兼容只有 IMSI 的白名单模式 (SN 为空字符串)
-            QString imsi = parts[0].trimmed();
-            m_dataMap.insert(imsi, "");
+            // 如果清洗后为空（比如读到了纯表头 "IMSI"），则跳过
+            if (imsiKey.isEmpty()) continue;
+
+            QString snVal = "";
+            if (parts.size() >= 2) {
+                snVal = parts[1].trimmed();
+            }
+
+            // 存入 Map
+            m_dataMap.insert(imsiKey, snVal);
             loadedCount++;
         }
     }
 
     file.close();
-    qDebug() << "SNManager: 数据加载完成，共" << loadedCount << "条";
+    qDebug() << "SNManager: 数据加载完成，共" << loadedCount << "条 (已自动清洗非数字字符)";
     return true;
 }
-
 // 核心校验函数
 bool SnManager::checkIdentity(const QString &inputCode, QString &outSn)
 {
-    // 加锁，保证读取安全性
     QMutexLocker locker(&m_mutex);
 
-    if (m_dataMap.contains(inputCode)) {
-        // 找到了！
-        outSn = m_dataMap.value(inputCode);
+    // 【关键修复4】 校验时，同样把输入的内容清洗为纯数字再查表
+    // 这样 串口读到的 "IMSI: 460..." 也能匹配上库里的 "460..."
+    QString cleanInput = extractDigits(inputCode);
+
+    if (cleanInput.isEmpty()) {
+        outSn.clear();
+        return false;
+    }
+
+    // 增加调试日志，方便你看清到底拿什么在查什么
+    // qDebug() << "SNManager Check: Input=" << inputCode << " Clean=" << cleanInput;
+
+    if (m_dataMap.contains(cleanInput)) {
+        outSn = m_dataMap.value(cleanInput);
         return true;
     }
 
-    // 没找到
     outSn.clear();
     return false;
 }
