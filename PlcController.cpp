@@ -25,9 +25,8 @@ PlcController::PlcController(QObject *parent) : QObject(parent)
     connect(m_socket, QOverload<QAbstractSocket::SocketError>::of(&QTcpSocket::error),
             this, &PlcController::onSocketError);
 
-    // [修改] 将轮询改为单次触发模式 (One-Shot)，实现“收到回复后再发下一次”
     // 配合 1000ms 间隔，模拟 MFC 的阻塞式低频节奏
-    m_pollTimer->setSingleShot(true);
+    m_pollTimer->setSingleShot(false); // 循环触发，模拟 MFC OnTimer
     connect(m_pollTimer, &QTimer::timeout, this, &PlcController::onPollTimerTimeout);
 }
 
@@ -151,6 +150,11 @@ void PlcController::onPollTimerTimeout()
         return;
     }
 
+    // [新增] 简单的防堆积检查：如果 socket 还有没发完的数据，这次先不发
+    if (m_socket->bytesToWrite() > 0) {
+        return;
+    }
+
     int address = 1600; // 固定为启动信号地址
 
     // 发送读指令 (读 1 位)
@@ -178,14 +182,43 @@ QByteArray PlcController::buildWritePacket(int address, bool value)
 
 void PlcController::parseResponse(const QByteArray &data)
 {
-    QString resp = QString::fromLatin1(data).trimmed();
+    // [修改 1] 引入静态缓存，应对 TCP 拆包 (Packet Fragmentation)
+    // 作用：如果一次收到的数据不完整（比如只收到了 "80"），先存起来，等下一波 "001" 来了再拼起来处理
+    // 注意：这里使用 static 是为了简单适配；最规范的做法是在 .h 中定义 m_recvBuffer 成员变量
+    static QByteArray buffer;
 
+    // 防止缓存无限膨胀（比如收到了一堆乱码），超过 1KB 就强制清空
+    if (buffer.size() > 1024) {
+        buffer.clear();
+    }
+
+    buffer.append(data);
+
+    // [修改 2] 长度校验
+    // 读响应通常是 5位 ("80001")，写响应是 4位 ("8000")
+    // 如果缓存里的数据太短，说明包还没收全，直接 return 等待下一次 readyRead
+    if (buffer.length() < 4) {
+        return;
+    }
+
+    // 转换为字符串并去除首尾空白
+    QString resp = QString::fromLatin1(buffer).trimmed();
+
+    // 再次校验 Trim 后的长度（防止 buffer 里全是空格或换行）
+    if (resp.length() < 4) {
+        return;
+    }
+
+    // --- 到了这里说明收到了足够处理的数据 ---
+    // 清空缓存，准备接收下一条指令（假设 PLC 是一问一答模式）
+    buffer.clear();
+
+    // [逻辑保持不变] 业务解析逻辑
     // 读指令的响应通常是 "80000" 或 "80001" (A-1E 协议)
     // 写指令的响应是 "8000"
     if (resp.startsWith("8000")) {
 
         // 如果长度只有 4 (即 "8000")，说明是写的响应，或者是无效读取，跳过逻辑判定
-        // 但注意：这里不能直接 return，必须保证函数末尾的 Timer 重启逻辑被执行
         if (resp.length() > 4) {
             bool isOn = resp.endsWith("1");
 
@@ -208,11 +241,9 @@ void PlcController::parseResponse(const QByteArray &data)
         }
     }
 
-    // [新增] 核心修改：只有在收到 PLC 回复后（无论读写成功与否），才启动下一次轮询定时器
-    // 形成 "请求 -> 回复 -> 等待1秒 -> 请求" 的闭环，防止请求堆积压垮 PLC
-    if (m_isEnabled && m_socket->state() == QAbstractSocket::ConnectedState) {
-        if (!m_pollTimer->isActive()) {
-            m_pollTimer->start(1000);
-        }
-    }
+    // [修改 3 - 核心] 彻底删除了底部的 Timer 重启逻辑！
+    // m_pollTimer->start(1000);  <-- 这行代码被删除了
+
+    // 原因：我们已经在 PlcController 的构造函数或 init 中将定时器设为了“周期性触发” (SingleShot = false)。
+    // 无论这里是否成功解析、是否 return，1秒后的定时器事件都会自动发生，确保轮询“永不停止”。
 }

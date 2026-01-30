@@ -1060,61 +1060,62 @@ QString DeviceChannelWidget::getBarcode() const {
 
 void DeviceChannelWidget::startTest(bool keepBarcode)
 {
-    // =========================================================
-    // 1. 【防重入检查】 (保持你原有的逻辑)
-    // =========================================================
+    // 【DEBUG 1】 打印函数入口，确认是否被 MainWindow 调用了
+    qDebug() << ">>> [DEBUG] Ch" << m_id << ": startTest() called. keepBarcode=" << keepBarcode;
+
+    // 1. 防重入检查
     if (m_isTesting) {
+        // 【DEBUG 2】 打印被拦截的原因
+        qDebug() << ">>> [DEBUG] Ch" << m_id << ": Warning - Already testing. Request ignored.";
         if (m_logView) m_logView->appendPlainText(">>> [警告] 测试正在进行中，忽略重复启动请求。");
         return;
     }
 
-    // =========================================================
-    // 2. 【核心修复：界面重置与条码保护】
-    // =========================================================
-    // 这里是将 resetUI 收敛进来的最佳位置。
-    // 必须在打开串口之前、检查完忙碌状态之后执行。
-
     QString savedSn;
-
     // A. 如果需要保留条码，先备份
     if (keepBarcode && m_editBarcode) {
         savedSn = m_editBarcode->text();
     }
 
-    // B. 执行标准重置 (清空表格、变灰、清空LogView、清空输入框)
-    // 请确保你有这个函数，如果没有，把 m_editBarcode->clear() 等逻辑写在这里
+    // B. 执行标准重置
     resetUI();
 
     // C. 如果备份了条码，现在填回去
     if (keepBarcode && m_editBarcode) {
-        m_editBarcode->setValidator(nullptr); // 再次确保移除限制
-        m_editBarcode->setText(savedSn);      // 填回条码
+        m_editBarcode->setValidator(nullptr);
+        m_editBarcode->setText(savedSn);
     }
 
-
-    // =========================================================
-    // 3. 【硬件启动逻辑】 (你原有的代码)
-    // =========================================================
-
-    // 确保串口是打开的
+    // 3. 硬件启动逻辑
+    // 【DEBUG 3】 检查串口状态
     if (!m_serial->isOpen()) {
         if (m_cbPort && m_cbBaud) {
-            m_serial->setPortName(m_cbPort->currentText());
+            QString portName = m_cbPort->currentText();
+            qDebug() << ">>> [DEBUG] Ch" << m_id << ": Attempting to open serial port:" << portName;
+
+            m_serial->setPortName(portName);
             m_serial->setBaudRate(m_cbBaud->currentText().toInt());
 
             if (!m_serial->open(QIODevice::ReadWrite)) {
-                // 注意：如果打开失败，这里的 log 可能看不见(因为刚才 resetUI 清空了)
-                // 所以建议 resetUI 时不要清空 logView，或者在这里重新 append
-                if (m_logView) m_logView->appendPlainText(">>> Error: 无法打开串口，测试无法启动!");
+                // 【DEBUG 4 - 关键】 打印串口打开失败的具体原因
+                qDebug() << ">>> [CRITICAL ERROR] Ch" << m_id << ": Serial Open Failed! Reason:" << m_serial->errorString();
+
+                // 此时 UI 刚被 reset，赶紧补一句 Log 让操作员看见
+                if (m_logView) m_logView->appendPlainText(QString(">>> Error: 无法打开串口 %1! 原因: %2").arg(portName).arg(m_serial->errorString()));
                 return;
             }
+            qDebug() << ">>> [DEBUG] Ch" << m_id << ": Serial opened successfully.";
+        } else {
+            qDebug() << ">>> [DEBUG] Ch" << m_id << ": ComboBox pointer is null!";
         }
+    } else {
+        qDebug() << ">>> [DEBUG] Ch" << m_id << ": Serial was already open.";
     }
 
-    // 设置状态位 (落锁)
+    // 设置状态位
     m_isTesting = true;
 
-    // 创建日志文件
+    // 创建日志文件 (这里面我也加了 Debug)
     createLogFile();
 
     if (m_logView) {
@@ -1129,12 +1130,16 @@ void DeviceChannelWidget::startTest(bool keepBarcode)
             m_logView->appendPlainText(QString(">>> 超时倒计时已启动: %1 秒").arg(timeoutMs / 1000.0));
         }
     }
+
+    qDebug() << ">>> [DEBUG] Ch" << m_id << ": startTest() finished successfully.";
 }
 
 // ===========================================================================
     // [防漏补缺] 如果之前没有添加 createLogFile，请把这个也加上
     // ===========================================================================
 void DeviceChannelWidget::createLogFile() {
+    qDebug() << ">>> [DEBUG] Ch" << m_id << ": createLogFile() called.";
+
     // 1. 关闭旧日志
     if(m_logFile) {
         if(m_logFile->isOpen()) m_logFile->close();
@@ -1142,22 +1147,36 @@ void DeviceChannelWidget::createLogFile() {
         m_logFile = nullptr;
     }
 
-    // 2. 生成路径 Logs/20260125/Ch1_123045.txt
-    QString dirPath = QString("Logs/%1").arg(QDate::currentDate().toString("yyyyMMdd"));
+    // 2. 生成路径
+    QString dateStr = QDate::currentDate().toString("yyyyMMdd");
+    QString dirPath = QString("Logs/%1").arg(dateStr);
+
     QDir dir;
-    if(!dir.exists(dirPath)) dir.mkpath(dirPath);
+    if(!dir.exists(dirPath)) {
+        qDebug() << ">>> [DEBUG] Ch" << m_id << ": Directory does not exist. Creating:" << dirPath;
+        if (!dir.mkpath(dirPath)) {
+            qDebug() << ">>> [CRITICAL ERROR] Ch" << m_id << ": Failed to create directory:" << dirPath;
+        }
+    }
 
     QString fileName = QString("%1/Ch%2_%3.txt")
                            .arg(dirPath)
                            .arg(m_id)
                            .arg(QDateTime::currentDateTime().toString("HHmmss"));
 
+    qDebug() << ">>> [DEBUG] Ch" << m_id << ": Target log file:" << fileName;
+
     // 3. 打开新文件
     m_logFile = new QFile(fileName);
     if(m_logFile->open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        // 成功
         if (m_logView) m_logView->appendPlainText(QString(">>> Log: %1").arg(fileName));
+        qDebug() << ">>> [DEBUG] Ch" << m_id << ": Log file created successfully.";
     } else {
-        if (m_logView) m_logView->appendPlainText(">>> Warning: 创建日志文件失败!");
+        // 失败
+        QString err = m_logFile->errorString();
+        qDebug() << ">>> [CRITICAL ERROR] Ch" << m_id << ": File Open Failed! Error:" << err;
+        if (m_logView) m_logView->appendPlainText(QString(">>> Warning: 创建日志文件失败! (%1)").arg(err));
     }
 }
 
