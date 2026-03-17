@@ -175,50 +175,50 @@ QByteArray PlcController::buildReadPacket(int address, int count)
 QByteArray PlcController::buildWritePacket(int address, bool value)
 {
     int timeout = 10;
-    QString cmdStr = QString::asprintf("02FF%04X4D200000%04X0100%01X",
+    // [修正] 改为 %02X，确保生成 "00" 或 "01" (凑够一个完整字节)
+    QString cmdStr = QString::asprintf("02FF%04X4D200000%04X0100%02X",
                                        timeout, address, value ? 1 : 0);
     return cmdStr.toLatin1();
 }
 
 void PlcController::parseResponse(const QByteArray &data)
 {
-    // [修改 1] 引入静态缓存，应对 TCP 拆包 (Packet Fragmentation)
-    // 作用：如果一次收到的数据不完整（比如只收到了 "80"），先存起来，等下一波 "001" 来了再拼起来处理
-    // 注意：这里使用 static 是为了简单适配；最规范的做法是在 .h 中定义 m_recvBuffer 成员变量
+    // =========================================================
+    // 【核心修复】 引入静态缓存，专门解决 TCP 拆包问题
+    // =========================================================
     static QByteArray buffer;
 
-    // 防止缓存无限膨胀（比如收到了一堆乱码），超过 1KB 就强制清空
-    if (buffer.size() > 1024) {
-        buffer.clear();
-    }
-
+    // 1. 追加新收到的数据到缓存末尾
     buffer.append(data);
 
-    // [修改 2] 长度校验
-    // 读响应通常是 5位 ("80001")，写响应是 4位 ("8000")
-    // 如果缓存里的数据太短，说明包还没收全，直接 return 等待下一次 readyRead
-    if (buffer.length() < 4) {
+    // 2. 保护机制：如果缓存堆积太多（比如全是乱码），强制清空，防止内存溢出
+    if (buffer.size() > 1024) {
+        buffer.clear();
         return;
     }
 
-    // 转换为字符串并去除首尾空白
+    // 3. 长度校验：如果拼凑的数据还不够长（最短也要4位，如"8000"），就先别处理，等下一段数据
+    if (buffer.length() < 4) {
+        return; // <--- 关键！这次不处理，保留 buffer 等下次 readyRead
+    }
+
+    // 4. 解析数据
     QString resp = QString::fromLatin1(buffer).trimmed();
 
-    // 再次校验 Trim 后的长度（防止 buffer 里全是空格或换行）
+    // 再次校验去空格后的长度
     if (resp.length() < 4) {
         return;
     }
 
-    // --- 到了这里说明收到了足够处理的数据 ---
-    // 清空缓存，准备接收下一条指令（假设 PLC 是一问一答模式）
-    buffer.clear();
+    // --- 只有数据完整了，才开始业务逻辑 ---
 
-    // [逻辑保持不变] 业务解析逻辑
     // 读指令的响应通常是 "80000" 或 "80001" (A-1E 协议)
-    // 写指令的响应是 "8000"
     if (resp.startsWith("8000")) {
 
-        // 如果长度只有 4 (即 "8000")，说明是写的响应，或者是无效读取，跳过逻辑判定
+        // 既然已经匹配上了头，说明这是一条有效指令，清空缓存准备接下一条
+        // (放在这里是为了防止 buffer 里残留旧数据)
+        buffer.clear();
+
         if (resp.length() > 4) {
             bool isOn = resp.endsWith("1");
 
@@ -228,8 +228,9 @@ void PlcController::parseResponse(const QByteArray &data)
                 if (m_lastStartSignalVal != 1) {
                     m_lastStartSignalVal = 1;
                     qDebug() << "PLC Start Signal (M1600) Rising Edge Detected!";
+                    // 打印到控制台，让你看见！
                     emit logMessage(">>> [PLC] 收到启动信号 (M1600=1)");
-                    emit plcStartSignalReceived(); // 触发主窗口开始测试
+                    emit plcStartSignalReceived();
                 }
             }
             else {
@@ -240,10 +241,13 @@ void PlcController::parseResponse(const QByteArray &data)
             }
         }
     }
+    else {
+        // 如果数据够长了（比如都10位了）还不是 8000 开头，说明是乱码或错位
+        // 清空缓存，重新开始匹配
+        if (buffer.length() > 20) {
+            buffer.clear();
+        }
+    }
 
-    // [修改 3 - 核心] 彻底删除了底部的 Timer 重启逻辑！
-    // m_pollTimer->start(1000);  <-- 这行代码被删除了
-
-    // 原因：我们已经在 PlcController 的构造函数或 init 中将定时器设为了“周期性触发” (SingleShot = false)。
-    // 无论这里是否成功解析、是否 return，1秒后的定时器事件都会自动发生，确保轮询“永不停止”。
+    // 注意：这里不需要重启定时器，因为你的构造函数里已经是 setSingleShot(false) 了
 }
